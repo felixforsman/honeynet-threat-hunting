@@ -1,0 +1,112 @@
+##############################################################################
+# DV1686 Threat Hunting Project - custom Suricata rules for the 7 IoCs
+# Place in /etc/suricata/rules/local_threat_hunting.rules and add
+#   include $RULE-FILES: local_threat_hunting.rules
+# to suricata.yaml, then suricata-update / restart.
+#
+# All blocking rules use "drop" (inline/IPS mode). If Suricata is running in IDS-only
+# (af-packet, not inline NFQUEUE/AF_PACKET IPS mode), change "drop" to "alert" -
+# it will log/alert but not actually block; real blocking in IDS mode needs a
+# firewall rule instead (see the iptables companion commands below each one).
+# In the lab, Suricata ran in passive IDS mode, so these rules acted as alert rules.
+##############################################################################
+
+# --- IoC 1: 179.43.133.154 - top cross-honeypot SSH/Telnet attacker ---
+# (50 OTX pulses, AbuseIPDB 100/100)
+drop ip 179.43.133.154 any -> $HOME_NET any (msg:"LOCAL ThreatHunt - Known attacker IP 179.43.133.154 (OTX/AbuseIPDB confirmed)"; sid:9000001; rev:1;)
+# iptables equivalent:
+#   iptables -A INPUT -s 179.43.133.154 -j DROP
+
+# --- IoC 2: 195.178.110.227 - anti-honeypot recon / GPU-fingerprinting script ---
+# (one Cowrie session; never dropped a payload against our honeypots)
+drop ip 195.178.110.227 any -> $HOME_NET any (msg:"LOCAL ThreatHunt - Anti-honeypot recon/fingerprinting bot 195.178.110.227"; sid:9000002; rev:1;)
+# iptables equivalent:
+#   iptables -A INPUT -s 195.178.110.227 -j DROP
+
+# --- IoC 3: malware-dropper host 213.232.114.14 (serves telnetd, kworker) ---
+drop ip any any -> 213.232.114.14 any (msg:"LOCAL ThreatHunt - Block malware-dropper host 213.232.114.14 (Mirai-style telnetd/kworker)"; sid:9000003; rev:1;)
+# Also detect the specific HTTP fetch pattern even from a different host IP:
+alert http any any -> any any (msg:"LOCAL ThreatHunt - HTTP request for known Mirai-style payload filename"; flow:to_server,established; http.uri; content:"/telnetd"; sid:9000031; rev:1;)
+alert http any any -> any any (msg:"LOCAL ThreatHunt - HTTP request for known Mirai-style payload filename (kworker)"; flow:to_server,established; http.uri; content:"/kworker"; sid:9000032; rev:1;)
+# iptables equivalent:
+#   iptables -A OUTPUT -d 213.232.114.14 -j DROP
+
+# --- IoC 4: malware-dropper host 45.198.224.34 (serves snype.sh/.x86/.mpsl) ---
+drop ip any any -> 45.198.224.34 any (msg:"LOCAL ThreatHunt - Block malware-dropper host 45.198.224.34 (Snype IoT botnet)"; sid:9000004; rev:1;)
+alert http any any -> any any (msg:"LOCAL ThreatHunt - HTTP request for Snype botnet payload"; flow:to_server,established; http.uri; content:"snype"; sid:9000041; rev:1;)
+# iptables equivalent:
+#   iptables -A OUTPUT -d 45.198.224.34 -j DROP
+
+# --- IoC 5: "mdrfckr" SSH-key persistence script (1,008 source IPs) ---
+# 1,495 Cowrie sessions from 1,008 different IPs ran the same script: it wipes
+# ~/.ssh, installs one RSA key with the comment "mdrfckr" in authorized_keys
+# (SHA256:MkYY9qiVsFGBC5WkjoClCkwEFW5iSjcGQF7m4n4H7Cw) and collects system info.
+# The older hash 01ba4719...ca546b is only the SHA-256 of a one-newline file
+# written to /etc/hosts.deny by the same script, so it is not used as a rule.
+#
+# SSH is encrypted, so Suricata cannot match the key or the commands on the
+# wire. The rule therefore alerts on SSH connections from the 1,008 source IPs
+# seen running the script (mdrfckr_ips.txt), loaded as an IP-reputation list.
+# The key string itself is matched in the Cowrie log on the honeypots (see below).
+#
+# Setup:
+#   1. cp mdrfckr_iprep.list /etc/suricata/iprep/mdrfckr.list     (lines: <ip>,1,100)
+#   2. /etc/suricata/iprep/categories.txt contains one line:
+#        1,mdrfckr,mdrfckr SSH-key campaign
+#   3. suricata.yaml:
+#        default-reputation-path: /etc/suricata/iprep
+#        reputation-categories-file: categories.txt
+#        reputation-files:
+#          - mdrfckr.list
+drop tcp any any -> $HOME_NET [22,2222] (msg:"LOCAL ThreatHunt - SSH from a source seen running the mdrfckr key script"; iprep:src,mdrfckr,>,50; classtype:trojan-activity; sid:9000005; rev:2;)
+# NOTE: this rule is NOT tested with Suricata (it was not available when it was written).
+# Host-side key match in the Cowrie JSON log (run on each honeypot):
+#   jq -c 'select(.eventid=="cowrie.command.input" and (.input|contains("mdrfckr")))' cowrie.json*
+# iptables equivalent (ipset, since there are 1,008 addresses):
+#   ipset create mdrfckr hash:ip
+#   while read ip; do ipset add mdrfckr $ip; done < mdrfckr_ips.txt
+#   iptables -A INPUT -p tcp --dport 22 -m set --match-set mdrfckr src -j DROP
+
+# --- IoC 6: malformed ICS protocol probes against Conpot (S7comm + Modbus) ---
+# CORRECTION (superseding an earlier draft of this rule): we originally
+# attributed ENIP "parser crash" log entries in Conpot's cpppo library to
+# deliberate ICS protocol fuzzing. On closer inspection of the raw log, those
+# entries were generic internet-wide multi-protocol scanners sending
+# completely unrelated protocol data (TLS ClientHello, plain HTTP GET, RDP
+# connection cookies, BitTorrent handshakes, Niagara Fox probes, and literal
+# Censys "MGLNDD_<ip>_<port>" banner-grab strings) to the ENIP port. cpppo
+# correctly rejected this non-ENIP input - that is expected parser behavior,
+# not evidence of ICS-specific fuzzing, so that claim and rule were dropped.
+#
+# The real protocol-level anomaly in the data: Conpot's S7comm service logged
+# 28 genuine COTP connection-request parsing exceptions ("malformed variable
+# header structure" x18, "malformed packet header structure" x10) from 16
+# distinct source IPs spread across the full month-long collection window
+# (each exception appears twice in conpot.log, so the raw line counts are
+# double these figures). Separately,
+# Conpot's Modbus/TCP service logged 283 connections where the client
+# declared a deliberately oversized MBAP frame-length field (a classic
+# buffer-handling probe), from many source IPs, three of which
+# (35.203.211.109, 35.203.210.195, 147.185.133.7) repeated it 16 times each.
+#
+# Modbus: Suricata has a native Modbus app-layer parser, so this is an exact
+# detection, not an approximation:
+alert modbus any any -> $HOME_NET 502 (msg:"LOCAL ThreatHunt - Modbus/TCP client declared invalid/oversized frame length (ICS protocol probing)"; app-layer-event:modbus.invalid_length; sid:9000061; rev:1;)
+# S7comm: Suricata has no native S7comm protocol decoder, so this rule is
+# intentionally broad - it flags all COTP connection attempts to the
+# Conpot-exposed S7 port (102) for manual review, since matching the specific
+# malformed-header condition would require a custom S7comm parser plugin:
+alert tcp any any -> $HOME_NET 102 (msg:"LOCAL ThreatHunt - S7comm/COTP connection to ICS honeypot (review for malformed header - 28 genuine parser exceptions observed from 16 source IPs)"; flow:to_server; sid:9000062; rev:1;)
+# Recommended real-world mitigation: firewall off TCP 102 (S7) and TCP/UDP
+# 502 (Modbus) from the internet except where genuinely needed, and keep
+# PLC/RTU firmware (and any software S7comm/Modbus stack) patched against
+# known malformed-packet parsing vulnerabilities.
+
+# --- IoC 7: NTP MON_LIST DDoS-reflector-recruitment probes, 71.6.232.0/24 ---
+drop udp 71.6.232.0/24 any -> $HOME_NET 123 (msg:"LOCAL ThreatHunt - NTP MON_LIST probe from known reflector-recon range 71.6.232.0/24"; sid:9000007; rev:1;)
+# General hardening (beyond this one /24): disable "monlist" (ntpdc mode 7)
+# entirely on any real NTP service - it's deprecated and only used for abuse:
+#   echo "disable monitor" >> /etc/ntp.conf
+# iptables equivalent (rate-limit instead of hard block, since NTP is a real service):
+#   iptables -A INPUT -p udp --dport 123 -m recent --name ntp_monlist --set
+#   iptables -A INPUT -p udp --dport 123 -m recent --name ntp_monlist --update --seconds 60 --hitcount 5 -j DROP
