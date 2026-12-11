@@ -1,0 +1,8 @@
+# Raw logs and generated output
+*.tgz
+*.json
+*.json.*
+logs/
+merged*.csv
+merged*.jsonl
+__pycache__/
